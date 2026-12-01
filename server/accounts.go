@@ -3438,6 +3438,90 @@ func (s *Server) UpdateAccountClaims(a *Account, ac *jwt.AccountClaims) {
 	s.updateAccountClaimsWithRefresh(a, ac, true)
 }
 
+// UpdateAccountRevocations will update the user revocations of an existing
+// account with the ones from the claims and close the client connections
+// they revoke, as UpdateAccountClaims does. Nothing else in the claims is
+// used. Exports, imports, limits and permissions are left untouched, so
+// service imports are not rebuilt and requests through them do not see a
+// transient no responders while the revocations are applied. Callers should
+// only use this when the claims differ from the ones applied last in their
+// user revocations alone, and use UpdateAccountClaims otherwise. As with
+// UpdateAccountClaims, updates of the same account that run concurrently
+// are not ordered, so the caller should serialize them.
+// Lock MUST NOT be held upon entry.
+func (s *Server) UpdateAccountRevocations(a *Account, ac *jwt.AccountClaims) {
+	if a == nil || ac == nil {
+		return
+	}
+	// Serialize with other revocation updates, and with each part of a full
+	// claims update that holds this lock.
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	s.Debugf("Updating account revocations: %s/%s", a.Name, ac.Name)
+
+	a.mu.Lock()
+	// We will always replace whatever we had with most current, so no
+	// need to look at what we have.
+	if len(ac.Revocations) > 0 {
+		a.usersRevoked = make(map[string]int64, len(ac.Revocations))
+		for pk, t := range ac.Revocations {
+			a.usersRevoked[pk] = t
+		}
+	} else {
+		a.usersRevoked = nil
+	}
+	a.updated = time.Now()
+	// Grab the clients in the same critical section that replaced the
+	// revocations, as updateAccountClaimsWithRefresh does.
+	clients := a.getClientsLocked()
+	a.mu.Unlock()
+
+	// The checks below are the ones in updateAccountClaimsWithRefresh, under
+	// the same condition, and we use ac to avoid the account lock.
+	if ac.Revocations == nil {
+		return
+	}
+	for _, c := range clients {
+		c.mu.Lock()
+		// A client that authenticated with a user JWT, directly or through
+		// auth callout, has an nkey user that holds the user's public key
+		// and the JWT's issuedAt. Callout users have no JWT in their options.
+		var nkeyUserID string
+		var issuedAt int64
+		if c.user != nil {
+			issuedAt = c.user.Issued
+			nkeyUserID = c.user.Nkey
+		}
+		theJWT := c.opts.JWT
+		c.mu.Unlock()
+		if theJWT != _EMPTY_ {
+			if juc, err := jwt.DecodeUserClaims(theJWT); err != nil {
+				c.Debugf("User JWT not valid: %v", err)
+				c.authViolation()
+				continue
+			} else if ac.IsClaimRevoked(juc) {
+				c.sendErrAndDebug("User Authentication Revoked")
+				c.closeConnection(Revocation)
+				continue
+			}
+		}
+		if nkeyUserID != _EMPTY_ && issuedAt > 0 {
+			seconds, ok := ac.Revocations[jwt.All]
+			if ok && seconds >= issuedAt {
+				c.sendErrAndDebug("User Authentication Revoked")
+				c.closeConnection(Revocation)
+				continue
+			}
+			seconds, ok = ac.Revocations[nkeyUserID]
+			if ok && seconds >= issuedAt {
+				c.sendErrAndDebug("User Authentication Revoked")
+				c.closeConnection(Revocation)
+				continue
+			}
+		}
+	}
+}
+
 func (a *Account) traceLabel() string {
 	if a == nil {
 		return _EMPTY_

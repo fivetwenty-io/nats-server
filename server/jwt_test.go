@@ -8978,3 +8978,165 @@ func TestApplyAccountLimitsDoesNotDisconnectAtExactSubsLimit(t *testing.T) {
 	c.mu.Unlock()
 	require_False(t, closed)
 }
+
+func TestJWTUpdateAccountRevocations(t *testing.T) {
+	s, _ := runTrustedServer(t)
+	defer s.Shutdown()
+
+	okp, _ := nkeys.FromSeed(oSeed)
+
+	// Exporter of the service.
+	ekp, _ := nkeys.CreateAccount()
+	epub, _ := ekp.PublicKey()
+	eac := jwt.NewAccountClaims(epub)
+	eac.Exports.Add(&jwt.Export{Subject: "svc.>", Type: jwt.Service})
+	ejwt, err := eac.Encode(okp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, epub, ejwt)
+
+	// Importer of the service, whose users we revoke.
+	ikp, _ := nkeys.CreateAccount()
+	ipub, _ := ikp.PublicKey()
+	iac := jwt.NewAccountClaims(ipub)
+	iac.Imports.Add(&jwt.Import{Account: epub, Subject: "svc.>", Type: jwt.Service})
+	ijwt, err := iac.Encode(okp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, ipub, ijwt)
+
+	iacc, err := s.LookupAccount(ipub)
+	require_NoError(t, err)
+
+	ncExp := natsConnect(t, s.ClientURL(), createUserCreds(t, s, ekp))
+	defer ncExp.Close()
+	_, err = ncExp.Subscribe("svc.>", func(m *nats.Msg) { m.Respond([]byte("ok")) })
+	require_NoError(t, err)
+	require_NoError(t, ncExp.Flush())
+
+	ruc := jwt.NewUserClaims("requester")
+	ncReq := natsConnect(t, s.ClientURL(), createUserCredsEx(t, ruc, ikp))
+	defer ncReq.Close()
+
+	vuc := jwt.NewUserClaims("victim")
+	victimCreds := createUserCredsEx(t, vuc, ikp)
+	revoked := make(chan struct{}, 1)
+	ncVictim := natsConnect(t, s.ClientURL(), victimCreds, nats.NoReconnect(),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			if err != nil && strings.Contains(err.Error(), "authentication revoked") {
+				select {
+				case revoked <- struct{}{}:
+				default:
+				}
+			}
+		}))
+	defer ncVictim.Close()
+
+	_, err = ncReq.Request("svc.echo", nil, time.Second)
+	require_NoError(t, err)
+
+	// Snapshot the service imports, which must survive the revocations as they are.
+	serviceImports := func() map[*serviceImport]struct{} {
+		iacc.mu.RLock()
+		defer iacc.mu.RUnlock()
+		sis := make(map[*serviceImport]struct{})
+		for _, l := range iacc.imports.services {
+			for _, si := range l {
+				sis[si] = struct{}{}
+			}
+		}
+		return sis
+	}
+	before := serviceImports()
+	require_True(t, len(before) > 0)
+	lastUpdate := func() time.Time {
+		iacc.mu.RLock()
+		defer iacc.mu.RUnlock()
+		return iacc.updated
+	}
+	updated := lastUpdate()
+
+	// Keep requesting through the import while the revocations are applied.
+	var requests atomic.Int64
+	stop := make(chan struct{})
+	reqErr := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := ncReq.Request("svc.echo", nil, time.Second); err != nil {
+				reqErr <- err
+				return
+			}
+			requests.Add(1)
+		}
+	}()
+
+	// Revoke the victim as of now. The requester is revoked as of a time
+	// before its JWT was issued, which must not close its connection.
+	iac.Revoke(vuc.Subject)
+	iac.Revocations.Revoke(ruc.Subject, time.Unix(ruc.IssuedAt-1, 0))
+	// Apply the revocations until enough requests went through meanwhile.
+	const minRequests = 100
+	for start := time.Now(); requests.Load() < minRequests && len(reqErr) == 0 && time.Since(start) < 5*time.Second; {
+		s.UpdateAccountRevocations(iacc, iac)
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-reqErr:
+		t.Fatalf("Request through the service import failed while revoking: %v", err)
+	default:
+	}
+	require_True(t, requests.Load() >= minRequests)
+	require_True(t, lastUpdate().After(updated))
+
+	// The revoked user must have been disconnected.
+	select {
+	case <-revoked:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Expected the revoked connection to be closed")
+	}
+	// And refused when connecting again.
+	require_True(t, iacc.checkUserRevoked(vuc.Subject, vuc.IssuedAt))
+	_, err = nats.Connect(s.ClientURL(), victimCreds)
+	require_True(t, errors.Is(err, nats.ErrAuthorization))
+
+	// The imports are the very same ones and still answer.
+	after := serviceImports()
+	require_Equal(t, len(after), len(before))
+	for si := range before {
+		if _, ok := after[si]; !ok {
+			t.Fatalf("Expected service import %q to be kept", si.from)
+		}
+	}
+	require_True(t, ncReq.IsConnected())
+	_, err = ncReq.Request("svc.echo", nil, time.Second)
+	require_NoError(t, err)
+
+	// Clearing the revocations replaces them, so the user may connect again.
+	iac.Revocations = nil
+	s.UpdateAccountRevocations(iacc, iac)
+	require_False(t, iacc.checkUserRevoked(vuc.Subject, vuc.IssuedAt))
+	nc := natsConnect(t, s.ClientURL(), victimCreds, nats.NoReconnect())
+	defer nc.Close()
+	require_NoError(t, nc.Flush())
+	require_True(t, ncReq.IsConnected())
+
+	// Revoking all users closes every connection of the account, and the
+	// requester is refused when it tries to reconnect.
+	require_Equal(t, iacc.NumLocalConnections(), 2)
+	iac.Revoke(jwt.All)
+	s.UpdateAccountRevocations(iacc, iac)
+	checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+		if n := iacc.NumLocalConnections(); n != 0 {
+			return fmt.Errorf("Expected no connections, got %d", n)
+		}
+		return nil
+	})
+	require_True(t, ncExp.IsConnected())
+}
