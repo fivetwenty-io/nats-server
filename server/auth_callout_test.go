@@ -5084,3 +5084,130 @@ func TestAuthCalloutOnlyFirstReplyHandled(t *testing.T) {
 	// The service's connection must not be blocked by its ignored replies.
 	require_NoError(t, at.authClient.FlushTimeout(time.Second))
 }
+
+func TestAuthCalloutUpdateAccountRevocations(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// TEST account.
+	tkp, tpub := createKey(t)
+	accClaim := jwt.NewAccountClaims(tpub)
+	accClaim.Name = "TEST"
+	accJwt, err := accClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH service account.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+
+	// The authorized user for the service.
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.EnableExternalAuthorization(upub)
+	authClaim.Authorization.AllowedAccounts.Add(tpub)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: {
+			type: "full"
+			dir: %s
+			allow_delete: false
+			interval: "2m"
+			timeout: "1.9s"
+		}
+		resolver_preload: {
+			%s: %s
+			%s: %s
+			%s: %s
+		}
+    `, ojwt, spub, t.TempDir(), apub, authJwt, tpub, accJwt, spub, sysJwt)
+
+	const token = "--secret--"
+
+	var mu sync.Mutex
+	users := make(map[string]string)
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		if opts.Token == token {
+			ujwt := createAuthUser(t, user, "user", tpub, tpub, tkp, 0, &jwt.NewUserClaims(user).UserPermissionLimits)
+			mu.Lock()
+			users[opts.Name] = ujwt
+			mu.Unlock()
+			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+		} else {
+			m.Respond(nil)
+		}
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+
+	creds = createBasicAccountUser(t, akp)
+	defer removeFile(t, creds)
+
+	connect := func(name string) (*nats.Conn, chan struct{}) {
+		revoked := make(chan struct{}, 1)
+		nc := ac.Connect(nats.UserCredentials(creds), nats.Name(name), nats.Token(token), nats.NoReconnect(),
+			nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				if err != nil && strings.Contains(err.Error(), "authentication revoked") {
+					select {
+					case revoked <- struct{}{}:
+					default:
+					}
+				}
+			}))
+		return nc, revoked
+	}
+	waitRevoked := func(revoked chan struct{}) {
+		t.Helper()
+		select {
+		case <-revoked:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Expected the revoked connection to be closed")
+		}
+	}
+	nc1, revoked1 := connect("first")
+	defer nc1.Close()
+	nc2, revoked2 := connect("second")
+	defer nc2.Close()
+
+	acc, err := ac.srv.LookupAccount(tpub)
+	require_NoError(t, err)
+
+	mu.Lock()
+	uc1, err1 := jwt.DecodeUserClaims(users["first"])
+	uc2, err2 := jwt.DecodeUserClaims(users["second"])
+	mu.Unlock()
+	require_NoError(t, err1)
+	require_NoError(t, err2)
+
+	// Revoke the user nkey the callout issued for the first connection. The
+	// second one is revoked as of a time before its JWT was issued, which
+	// must not close its connection.
+	accClaim.Revocations = make(jwt.RevocationList)
+	accClaim.Revocations.Revoke(uc1.Subject, time.Now().Add(time.Minute))
+	accClaim.Revocations.Revoke(uc2.Subject, time.Unix(uc2.IssuedAt-1, 0))
+	ac.srv.UpdateAccountRevocations(acc, accClaim)
+
+	waitRevoked(revoked1)
+	require_True(t, nc2.IsConnected())
+	require_NoError(t, nc2.Flush())
+
+	// Now revoke all users of the account.
+	accClaim.Revocations.Revoke(jwt.All, time.Now().Add(time.Minute))
+	ac.srv.UpdateAccountRevocations(acc, accClaim)
+
+	waitRevoked(revoked2)
+}
