@@ -3428,6 +3428,82 @@ func (s *Server) UpdateAccountClaims(a *Account, ac *jwt.AccountClaims) {
 	s.updateAccountClaimsWithRefresh(a, ac, true)
 }
 
+// UpdateAccountRevocations will update the user revocations of an existing
+// account with the ones from the claims and close the client connections
+// they revoke. Only the revocations of the claims are used. Unlike
+// UpdateAccountClaims, exports, imports, limits and permissions are left
+// untouched, so service imports are not rebuilt and requests in flight
+// through them do not see a transient no responders while the revocations
+// are applied. Callers should only use this when the claims differ from the
+// applied ones in their revocations alone.
+// Lock MUST NOT be held upon entry.
+func (s *Server) UpdateAccountRevocations(a *Account, ac *jwt.AccountClaims) {
+	if a == nil || ac == nil {
+		return
+	}
+	// Serialize with full claim updates.
+	a.cmu.Lock()
+	defer a.cmu.Unlock()
+	s.Debugf("Updating account revocations: %s/%s", a.Name, ac.Name)
+
+	a.mu.Lock()
+	// We will always replace whatever we had with most current, so no
+	// need to look at what we have.
+	if len(ac.Revocations) > 0 {
+		a.usersRevoked = make(map[string]int64, len(ac.Revocations))
+		for pk, t := range ac.Revocations {
+			a.usersRevoked[pk] = t
+		}
+	} else {
+		a.usersRevoked = nil
+	}
+	clients := a.getClientsLocked()
+	a.mu.Unlock()
+
+	if len(ac.Revocations) == 0 {
+		return
+	}
+	for _, c := range clients {
+		c.mu.Lock()
+		// if we have an nkey user we are a callout user - save
+		// the issuedAt, and nkey user id to honor revocations
+		var nkeyUserID string
+		var issuedAt int64
+		if c.user != nil {
+			issuedAt = c.user.Issued
+			nkeyUserID = c.user.Nkey
+		}
+		theJWT := c.opts.JWT
+		c.mu.Unlock()
+		// Same checks as in updateAccountClaimsWithRefresh.
+		if theJWT != _EMPTY_ {
+			if juc, err := jwt.DecodeUserClaims(theJWT); err != nil {
+				c.Debugf("User JWT not valid: %v", err)
+				c.authViolation()
+				continue
+			} else if ac.IsClaimRevoked(juc) {
+				c.sendErrAndDebug("User Authentication Revoked")
+				c.closeConnection(Revocation)
+				continue
+			}
+		}
+		if nkeyUserID != _EMPTY_ && issuedAt > 0 {
+			seconds, ok := ac.Revocations[jwt.All]
+			if ok && seconds >= issuedAt {
+				c.sendErrAndDebug("User Authentication Revoked")
+				c.closeConnection(Revocation)
+				continue
+			}
+			seconds, ok = ac.Revocations[nkeyUserID]
+			if ok && seconds >= issuedAt {
+				c.sendErrAndDebug("User Authentication Revoked")
+				c.closeConnection(Revocation)
+				continue
+			}
+		}
+	}
+}
+
 func (a *Account) traceLabel() string {
 	if a == nil {
 		return _EMPTY_
